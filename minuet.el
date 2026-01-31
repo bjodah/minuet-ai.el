@@ -113,6 +113,7 @@ auto-suggestions will not be shown."
     "The provider to use for code completion.
 Must be one of the supported providers: codestral, openai, claude, etc."
     :type '(choice (const :tag "Codestral" codestral)
+                   (const :tag "GROQ Qwen 2.5 Coder" groq-qwen)
                    (const :tag "OpenAI" openai)
                    (const :tag "Claude" claude)
                    (const :tag "OpenAI Compatible" openai-compatible)
@@ -287,6 +288,25 @@ def fibonacci(n):
                  :suffix minuet--default-fim-suffix-function)
       :optional nil)
     "Config options for Minuet Codestral provider.")
+
+(defvar minuet-groq-qwen-options
+    '(:end-point "https://api.groq.com/openai/v1/chat/completions"
+      :api-key "GROQ_API_KEY"
+      :model "qwen-2.5-coder-32b"
+      :system
+      (:template minuet-default-system-template
+       :prompt minuet-default-prompt
+       :guidelines minuet-default-guidelines
+       :n-completions-template minuet-default-n-completion-template)
+      :fewshots minuet-default-fewshots
+      :chat-input
+      (:template minuet-default-chat-input-template
+       :language-and-tab minuet--default-chat-input-language-and-tab-function
+       :context-before-cursor minuet--default-chat-input-before-cursor-function
+       :context-after-cursor minuet--default-chat-input-after-cursor-function)
+      :optional nil)
+    "Config options for Minuet GROQ + Qwen 2.5 Coder provider.")
+
 
 (defvar minuet-openai-compatible-options
     `(:end-point "https://api.groq.com/openai/v1/chat/completions"
@@ -784,6 +804,15 @@ If using ollama you can just set it to 'TERM'." api-key)
     "Check if codestral if available."
     (minuet--get-api-key (plist-get minuet-codestral-options :api-key)))
 
+(defun minuet--groq-qwen-available-p ()
+    "Check if the specified groq-qwen service is available."
+    (when-let* ((options minuet-groq-qwen-options)
+                (env-var (plist-get options :api-key))
+                (end-point (plist-get options :end-point))
+                (model (plist-get options :model)))
+        (minuet--get-api-key env-var)))
+
+
 (defun minuet--openai-available-p ()
     "Check if openai if available."
     (minuet--get-api-key (plist-get minuet-openai-options :api-key)))
@@ -915,6 +944,49 @@ CONTEXT and CALLBACK will be passed to the base function."
      #'minuet--openai-get-text-fn
      context
      callback))
+
+(defun minuet--groq-qwen-complete (options context callback)
+    "The base function to complete code with openai API.
+OPTIONS are the provider options.  the completion items from json.
+CONTEXT is to be used to build the prompt.  CALLBACK is the function
+to be called when completion items arrive."
+    (minuet--with-temp-response
+     (push
+      (plz 'post (plist-get options :end-point)
+          :headers
+          `(("Content-Type" . "application/json")
+            ("Accept" . "application/json")
+            ("Authorization" . ,(concat "Bearer " (minuet--get-api-key (plist-get options :api-key)))))
+          :timeout minuet-request-timeout
+          :body
+          (json-serialize
+           `(,@(plist-get options :optional)
+             :stream t
+             :model ,(plist-get options :model)
+             :messages ,(vconcat
+                         `((:role "system"
+                            :content ,(minuet--make-system-prompt (plist-get options :system)))
+                           ,@(minuet--eval-value (plist-get options :fewshots))
+                           (:role "user"
+                            :content ,(minuet--make-chat-llm-shot context options))))))
+          :as 'string
+          :filter (minuet--make-process-stream-filter --response--)
+          :then
+          (lambda (json)
+              (when-let* ((result (minuet--stream-decode json #'minuet--openai-get-text-fn))
+                          (completion-items (minuet--parse-completion-itmes-default result))
+                          (completion-items (minuet--filter-context-sequence-in-items
+                                             completion-items
+                                             context))
+                          (completion-items (minuet--remove-spaces completion-items)))
+                  ;; insert the current result into the completion items list
+                  (funcall callback completion-items)))
+          :else
+          (lambda (err)
+              (minuet--handle-chat-completion-timeout
+               context err --response-- #'minuet--openai-get-text-fn "OpenAI" callback)))
+      minuet--current-requests)))
+
 
 (defun minuet--openai-fim-compatible-complete (context callback)
     "Complete code with openai fim API.
@@ -1208,6 +1280,7 @@ their endpoint and API key."
     (let* ((providers '(("OpenAI" . openai)
                         ("Claude" . claude)
                         ("Codestral" . codestral)
+                        ("GROQ Qwen 2.5 Coder" . groq-qwen)
                         ("OpenAI Compatible" . openai-compatible)
                         ("OpenAI FIM Compatible" . openai-fim-compatible)
                         ("Gemini" . gemini)))
@@ -1221,7 +1294,7 @@ their endpoint and API key."
         (plist-put options :model model)
 
         ;; For OpenAI compatible providers, also configure endpoint and API key
-        (when (memq provider '(openai-compatible openai-fim-compatible))
+        (when (memq provider '(openai-compatible openai-fim-compatible groq-qwen))
             (let* ((current-endpoint (plist-get options :end-point))
                    (current-api-key (plist-get options :api-key))
                    (endpoint (read-string "Endpoint URL: " (or current-endpoint "")))
